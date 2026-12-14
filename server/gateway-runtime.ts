@@ -10,7 +10,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAccountQuotaRefresh } from './quota/account-refresh.ts';
-import { archiveColdImage, archivePikPakImage } from './storage/cold-images.ts';
+import { createColdImageArchiver } from './storage/cold-images.ts';
 import { requireDiscordMembership } from './members/discord-auth.ts';
 import { recordDomainEvent } from './events/domain-events.ts';
 import {
@@ -1679,6 +1679,7 @@ function startColdImages() {
     !queueDispatcher.draining &&
     runningJobControls.size === 0 &&
     !store.hasActiveJobs();
+  const archive = createColdImageArchiver(store, r2Storage, pikpakStorage, idle);
   const run = async () => {
     if (runtimeClosing) {
       return;
@@ -1686,12 +1687,7 @@ function startColdImages() {
     let moved = false;
     try {
       if (idle()) {
-        coldImagePromise = (async () => {
-          if (pikpakStorage && (await archivePikPakImage(store, r2Storage, pikpakStorage, idle))) {
-            return true;
-          }
-          return archiveColdImage(store, r2Storage, idle);
-        })();
+        coldImagePromise = archive();
         moved = (await coldImagePromise) === true;
       }
     } catch {

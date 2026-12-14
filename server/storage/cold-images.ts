@@ -6,6 +6,59 @@ import type { PikPakStorage } from './pikpak-storage.ts';
 import type { JsonStore, StoreItem } from './sqlite-store.ts';
 import { recordDomainEvent } from '../events/domain-events.ts';
 
+// 错误对象可能持有凭据、请求地址、正文或用户数据。只输出固定阶段和允许的状态码。
+function logTransferFailure(stage: string, started: number, error: unknown) {
+  const failure = error as {
+    status?: number;
+    statusCode?: number;
+    code?: string;
+    name?: string;
+    cause?: { code?: string };
+  };
+  const status = failure?.status ?? failure?.statusCode;
+  const code = failure?.code ?? failure?.cause?.code ?? failure?.name;
+  console.error(
+    '[storage]',
+    JSON.stringify({
+      stage,
+      httpStatus:
+        status && Number.isInteger(status) && status >= 400 && status <= 599 ? status : null,
+      errorCode:
+        typeof code === 'string' &&
+        /^(EPIPE|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|AbortError|TimeoutError|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/.test(
+          code,
+        )
+          ? code
+          : null,
+      durationMs: Math.round(performance.now() - started),
+    }),
+  );
+}
+
+export function createColdImageArchiver(
+  store: JsonStore,
+  remote: R2Storage,
+  pikpak: PikPakStorage | null,
+  idle: () => boolean,
+) {
+  // 单图的一小时重试挡不住其他候选。转存链路故障时让本地归档继续独立推进。
+  let retryPikPakAt = 0;
+  const defer = () => {
+    retryPikPakAt = Date.now() + 15 * 60_000;
+  };
+  return async () => {
+    const now = Date.now();
+    if (
+      pikpak &&
+      now >= retryPikPakAt &&
+      (await archivePikPakImage(store, remote, pikpak, idle, now, defer))
+    ) {
+      return true;
+    }
+    return idle() && archiveColdImage(store, remote, idle);
+  };
+}
+
 function storageFact(
   db: object,
   image: StoreItem,
@@ -40,6 +93,7 @@ export async function archiveColdImage(
   if (!candidate) {
     return false;
   }
+  const started = performance.now();
   try {
     const file = storedImagePath(store.dataDir, candidate.file!);
     if (path.dirname(file) !== path.resolve(store.dataDir, 'images')) {
@@ -163,6 +217,7 @@ export async function archiveColdImage(
     );
     return true;
   } catch (error) {
+    logTransferFailure('local_to_r2', started, error);
     await store.update(
       (db) => {
         const current: StoreItem | null = store.loadItemForUpdate('images', candidate.id);
@@ -204,6 +259,7 @@ export async function archivePikPakImage(
   pikpak: PikPakStorage,
   idle = () => true,
   now = Date.now(),
+  deferTransfer?: () => void,
 ) {
   const candidate = await store.update(() => (idle() ? store.nextPikPakImage(now) : null), {
     persist: false,
@@ -214,14 +270,20 @@ export async function archivePikPakImage(
   const object = candidate.r2!;
   const attemptedAt = new Date(now).toISOString();
   const persistence = { immediate: true, dirtyRows: { images: [candidate.id] } };
+  let stage: 'r2_get' | 'pikpak_put' | 'r2_delete' | undefined;
+  let started = performance.now();
   try {
     if (object.pikpak && object.pikpak.url !== pikpak.config.url) {
       throw new Error('PikPak archive directory changed');
     }
     let uploaded = object;
     if (!object.pikpak?.uploadedAt) {
+      stage = 'r2_get';
       const bytes = await remote.get(object);
+      stage = 'pikpak_put';
+      started = performance.now();
       await pikpak.put(object, bytes);
+      stage = undefined;
       uploaded = await store.update((db) => {
         const current = store.loadItemForUpdate('images', candidate.id);
         if (!current?.r2 || current.r2.key !== object.key || current.r2.removedAt) {
@@ -238,7 +300,10 @@ export async function archivePikPakImage(
       return true;
     }
     // 只有上传确认的事实与投影均已提交，才允许移除 R2 副本。
+    stage = 'r2_delete';
+    started = performance.now();
     await remote.removeImage(uploaded);
+    stage = undefined;
     await store.update((db) => {
       const current = store.loadItemForUpdate('images', candidate.id);
       if (!current?.r2 || current.r2.key !== uploaded.key) {
@@ -251,6 +316,9 @@ export async function archivePikPakImage(
     }, persistence);
     return true;
   } catch (error) {
+    if (stage) {
+      logTransferFailure(stage, started, error);
+    }
     await store.update((db) => {
       const current = store.loadItemForUpdate('images', candidate.id);
       if (current?.r2 && current.r2.key === object.key && !current.r2.removedAt) {
@@ -259,6 +327,11 @@ export async function archivePikPakImage(
         pikpakFact(db, current, 'pikpak_failed', now);
       }
     }, persistence);
+    // 仅在远端失败已记账后允许继续。配置、事务和回执失败必须中止本轮。
+    if (stage && deferTransfer) {
+      deferTransfer();
+      return false;
+    }
     throw error;
   }
 }

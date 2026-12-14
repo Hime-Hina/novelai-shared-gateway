@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { Agent } from 'node:https';
+import type { Readable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { brotliCompress, brotliDecompress, constants } from 'node:zlib';
 import { createClient, type WebDAVClient } from 'webdav';
@@ -7,6 +10,18 @@ import { MAX_STORED_IMAGE_BYTES, type R2Image } from './r2-storage.ts';
 const compress = promisify(brotliCompress);
 const decompress = promisify(brotliDecompress);
 const maxArchiveBytes = MAX_STORED_IMAGE_BYTES + 1024 * 1024;
+
+async function rethrowPikPakError(error: unknown): Promise<never> {
+  // SDK 抛出 HTTP 状态错误时，未消费的响应流仍需关闭。清理失败不覆盖原始错误。
+  try {
+    const body = (error as { response?: { body?: Readable } })?.response?.body;
+    if (body) {
+      body.destroy();
+      await finished(body, { cleanup: true });
+    }
+  } catch {}
+  throw error;
+}
 
 export interface PikPakConfig {
   url: string;
@@ -117,7 +132,7 @@ export class PikPakStorage {
   readonly config: PikPakConfig;
   readonly client: WebDAVClient;
   constructor(config: PikPakConfig) {
-    this.config = config;
+    this.config = Object.freeze({ ...config });
     this.client = createClient(config.url, {
       username: config.username,
       password: config.password,
@@ -152,22 +167,38 @@ export class PikPakStorage {
       params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
       maxOutputLength: maxArchiveBytes,
     });
-    // PikPak ignores conditional PUT; hash-named files make retries write the same original content.
-    const uploaded = await this.client.putFileContents(filename, compressed, {
-      signal: AbortSignal.timeout(30000),
-    });
-    if (!uploaded) {
-      throw new Error('PikPak upload was not confirmed');
+    // 对端可能在请求体发完前拒绝 PUT。关闭响应流并不能停止剩余写入，
+    // 只销毁本次上传的连接，不打断正在读取历史图片的客户端。
+    const agent = new Agent({ keepAlive: false });
+    try {
+      const { url, username, password } = this.config;
+      const upload = createClient(url, { username, password, httpsAgent: agent });
+      const uploaded = await upload.putFileContents(filename, compressed, {
+        signal: AbortSignal.timeout(30000),
+      });
+      // 提前成功响应也不能把仍有写缓冲的连接当作完整上传，否则会误删 R2 原件。
+      const pending = Object.values(agent.sockets).some((sockets) =>
+        sockets?.some((socket) => socket.writableLength > 0),
+      );
+      if (!uploaded || pending) {
+        throw new Error('PikPak upload was not confirmed');
+      }
+      return compressed.length;
+    } catch (error) {
+      return rethrowPikPakError(error);
+    } finally {
+      agent.destroy();
     }
-    return compressed.length;
   }
 
   async get(image: R2Image): Promise<Buffer> {
     const filename = this.filename(image);
-    const response = await this.client.customRequest(filename, {
-      method: 'GET',
-      signal: AbortSignal.timeout(30000),
-    });
+    const response = await this.client
+      .customRequest(filename, {
+        method: 'GET',
+        signal: AbortSignal.timeout(30000),
+      })
+      .catch(rethrowPikPakError);
     const body = (response as typeof response & { body: AsyncIterable<Uint8Array> }).body;
     if (!body) {
       throw new Error('PikPak object body is missing');

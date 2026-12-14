@@ -181,7 +181,9 @@ export class R2Storage {
     await response.body?.cancel();
     // A timed-out PUT may have committed; never overwrite it, verify its bytes with GET instead.
     if (!response.ok && response.status !== 412) {
-      throw new Error(`R2 upload failed (HTTP ${response.status})`);
+      throw Object.assign(new Error(`R2 upload failed (HTTP ${response.status})`), {
+        statusCode: response.status,
+      });
     }
   }
 
@@ -318,7 +320,9 @@ export class R2Storage {
     const response = await this.request('DELETE', image.key);
     await response.body?.cancel();
     if (!response.ok && response.status !== 404) {
-      throw new Error(`R2 image removal failed (HTTP ${response.status})`);
+      throw Object.assign(new Error(`R2 image removal failed (HTTP ${response.status})`), {
+        statusCode: response.status,
+      });
     }
   }
 

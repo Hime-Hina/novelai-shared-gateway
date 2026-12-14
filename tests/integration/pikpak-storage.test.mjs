@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import {
   verifyEventProjections,
 } from '../../server/storage/sqlite-store.ts';
 import { migrateStorage } from '../../server/storage/sqlite-migrations.ts';
-import { archivePikPakImage } from '../../server/storage/cold-images.ts';
+import { archivePikPakImage, createColdImageArchiver } from '../../server/storage/cold-images.ts';
 import {
   ImageStorage,
   R2Storage,
@@ -110,7 +110,14 @@ async function fixture(t) {
       return new Response(null, { status: 401 });
     }
     if (method === 'PUT') {
+      if (!isPikPak && controls.localUpload) {
+        objects.set(key, Buffer.from(options.body));
+        return new Response(null, { status: 200 });
+      }
       assert.ok(isPikPak);
+      if (controls.pipe) {
+        throw Object.assign(new Error('synthetic-user:synthetic-password'), { code: 'EPIPE' });
+      }
       if (controls.failUpload) {
         return new Response(null, { status: 503 });
       }
@@ -199,6 +206,65 @@ async function fixture(t) {
     move: (at = now, idle = () => true) => archivePikPakImage(store, remote, pikpak, idle, at),
   };
 }
+
+test('PikPak 拒绝后继续本地归档，跨图退避，不泄露错误正文，恢复后仍按原回执释放', async (t) => {
+  const f = await fixture(t);
+  let clock = now;
+  t.mock.method(Date, 'now', () => clock);
+  const first = await f.seed('first', now - 9 * day);
+  const second = await f.seed('second', now - 8 * day);
+  const local = {
+    id: 'fresh',
+    file: 'images/fresh.png',
+    createdAt: new Date(now - 2 * day).toISOString(),
+    mimeType: 'image/png',
+  };
+  await writeFile(path.join(f.dataDir, local.file), png);
+  await f.store.update((db) => db.images.push(local), {
+    immediate: true,
+    dirtyRows: { images: [local.id] },
+  });
+  await f.store.enableEventAuthority();
+  const logs = t.mock.method(console, 'error', () => {});
+  const run = createColdImageArchiver(f.store, f.remote, f.pikpak, () => true);
+  f.controls.localUpload = true;
+  f.controls.failUpload = true;
+  assert.equal(await run(), true);
+  assert.deepEqual(f.calls, ['r2:GET', 'pikpak:PUT', 'r2:PUT', 'r2:GET']);
+  assert.ok((await f.store.findImage(local.id)).r2.localRemovedAt);
+  assert.equal((await f.store.findImage(first.id)).r2.removedAt, undefined);
+  clock += 60000;
+  assert.equal(await run(), false);
+  assert.equal(f.calls.length, 4);
+  f.controls.failUpload = false;
+  f.controls.pipe = true;
+  clock += 14 * 60000;
+  assert.equal(await run(), false);
+  assert.ok((await f.store.findImage(second.id)).pikpakError);
+  assert.equal(f.calls.includes('r2:DELETE'), false);
+  const output = JSON.stringify(logs.mock.calls.map((call) => call.arguments));
+  assert.match(output, /pikpak_put/);
+  assert.match(output, /503/);
+  assert.match(output, /EPIPE/);
+  assert.match(output, /durationMs/);
+  assert.doesNotMatch(output, /synthetic-user|synthetic-password|dav\.pikpak|private original/);
+  f.controls.pipe = false;
+  clock = now + 3600001;
+  assert.equal(await run(), true);
+  assert.ok((await f.store.findImage(first.id)).r2.removedAt);
+  assertReplay(f.store, first.id);
+});
+
+test('PikPak 上传回执提交失败时保留 R2 并向调度器报告事务错误', async (t) => {
+  const f = await fixture(t);
+  const image = await f.seed('receipt');
+  await f.store.enableEventAuthority();
+  f.failReceipt('pikpak_uploaded');
+  const run = createColdImageArchiver(f.store, f.remote, f.pikpak, () => true);
+  await assert.rejects(run(), /synthetic archive receipt failure/);
+  assert.deepEqual(f.calls, ['r2:GET', 'pikpak:PUT']);
+  assert.equal((await f.store.findImage(image.id)).r2.pikpak, undefined);
+});
 
 test('PikPak 配置只接受完整 HTTPS 凭据；URL 不携带凭据或查询参数', () => {
   assert.equal(pikpakConfig({}), null);
